@@ -110,6 +110,8 @@ class PeakCNN_UNet_4level_ConvNeXt(nn.Module):
         super().__init__()
         self.init_args = {'N_in': N_in, 'N_mid': N_mid, 'N_out': N_out,
                           'kernel_size': kernel_size, 'mlp_ratio': mlp_ratio}
+        #: Checkpoint metadata, populated by load_checkpoint.
+        self.meta = {}
 
         self.stem = nn.Sequential(
             nn.Conv2d(N_in, N_mid, kernel_size=1),
@@ -143,13 +145,28 @@ class PeakCNN_UNet_4level_ConvNeXt(nn.Module):
 
         return self.final(x)
 
-    def save_checkpoint(self, filepath: str):
-        torch.save({'arch': 'convnext', 'init_args': self.init_args,
-                    'state_dict': self.state_dict()}, filepath)
+    def save_checkpoint(self, filepath: str, extra: dict = None):
+        """Save weights, with ``extra`` stored under the ``meta`` key."""
+        ck = {'arch': 'convnext', 'init_args': self.init_args,
+              'state_dict': self.state_dict()}
+        if extra:
+            ck['meta'] = dict(extra)
+        torch.save(ck, filepath)
 
     @classmethod
     def load_checkpoint(cls, filepath: str, device='cpu'):
+        """Rebuild a model from a checkpoint; metadata lands in ``model.meta``.
+
+        Raises ValueError on a ``bias=True`` checkpoint, which this
+        architecture does not implement.
+        """
         ck = torch.load(filepath, map_location=device)
-        model = cls(**ck['init_args'])
+        args = dict(ck['init_args'])
+        if args.pop('bias', False):
+            raise ValueError(f'{filepath}: trained with bias=True; this '
+                             f'architecture is bias-free.')
+        model = cls(**args)
         model.load_state_dict(ck['state_dict'])
-        return model.to(device)
+        model = model.to(device)
+        model.meta = dict(ck.get('meta', {}))
+        return model

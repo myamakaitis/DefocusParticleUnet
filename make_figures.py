@@ -2,7 +2,7 @@
 
 Reproduces every figure from the repository contents:
 
-    fig_calstack.gif      — animated z-sweep through the calibration stack
+    fig_calstack.eps      — both calibration stacks, five planes each
     fig_density_range.eps — 4 densities, low-noise top / high-noise bottom
     fig_input_patch.eps  — example network input (grayscale, pixel-crisp)
     fig_labels.eps       — ground-truth label channels with a detail view
@@ -40,11 +40,10 @@ from pcnn import PeakCNN_UNet_4level_ConvNeXt
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 FIGS_DIR  = os.path.join(REPO_ROOT, "results", "figures")
 
-# Use LaTeX text rendering when available; otherwise fall back to mathtext.
+# LaTeX text rendering when available, otherwise mathtext.  fontset "stix" is
+# the serif math-italic for the labels that bypass usetex -- the multi-line
+# fig_labels titles.
 _USETEX = shutil.which("latex") is not None
-# mathtext.fontset = "stix" -> proper serif math-italic (Times-like) for the few
-# labels rendered without usetex (the multi-line fig_labels titles); avoids both
-# the sans-serif mathtext default and the stiff Computer-Modern look.
 plt.rcParams.update({"text.usetex": _USETEX, "font.family": "serif", "font.size": 12,
                      "mathtext.fontset": "stix"})
 PCT = r"\%" if _USETEX else r"%"
@@ -85,29 +84,105 @@ def _split_show(ax, img_ln, img_hn, vmax):
 # ----------------------------------------------------------------------------
 # Calibration z-stack GIF
 # ----------------------------------------------------------------------------
-def fig_calstack():
+#: Half-width of the synthetic crop, in template pixels.
+CAL_SYN_HALF = 64
+#: Image-pixel ticks per row, symmetric about the particle.  Each panel is
+#: scaled to its own maximum, linearly.
+CAL_TICKS_SYN = (-32, 0, 32)
+CAL_TICKS_EXP = (-20, 0, 20)
+#: Where the experimental stack lives, and how many planes across to show.
+EXP_CAL_DIR = os.path.join(REPO_ROOT, "templates", "Channel_cal")
+CAL_NCOL = 5
+
+
+def _synthetic_stack():
+    """The MicroSIG stack, area-averaged down to image pixels.  Not cropped.
+
+    The templates are rendered at PSF_XY_SCALE template pixels per image pixel;
+    the experimental stack is already at one pixel per pixel.
+    """
     stack = np.zeros((gen.NZ, gen.PSF_TILE_SIZE, gen.PSF_TILE_SIZE), np.float32)
     for i in range(gen.NZ):
-        stack[i] = np.asarray(Image.open(os.path.join(gen.PSF_DIR, f"B{i + 1:05d}.tif")))
-    stack /= stack.max()
-    c, half = gen.PSF_CENTER, 64
-    crop = stack[:, c - half:c + half, c - half:c + half]
-    z = np.linspace(0, 1, gen.NZ)
+        stack[i] = np.asarray(Image.open(
+            os.path.join(gen.PSF_DIR, f"B{i + 1:05d}.tif")))
+    n = int(round(gen.PSF_TILE_SIZE / gen.PSF_XY_SCALE))
+    # Image.BOX is area averaging.
+    out = np.stack([np.asarray(Image.fromarray(p).resize((n, n), Image.BOX))
+                    for p in stack]).astype(np.float32)
+    return out, np.linspace(0, 1, gen.NZ)
 
-    frames = []
-    for i in range(gen.NZ):
-        fig, ax = plt.subplots(figsize=(3, 3), dpi=150)
-        ax.imshow(crop[i], cmap="gray", vmin=0, vmax=1, interpolation="nearest")
-        ax.set_title(rf"$z = {z[i]:.2f}$")
-        ax.set_xticks(()); ax.set_yticks(())
-        fig.tight_layout()
-        fig.canvas.draw()
-        frames.append(Image.fromarray(np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()))
-        plt.close(fig)
 
-    out = os.path.join(FIGS_DIR, "fig_calstack.gif")
-    frames[0].save(out, save_all=True, append_images=frames[1:], duration=100, loop=0)
-    print("wrote", out)
+def _experimental_stack():
+    """The measured stack, already at one template pixel per image pixel."""
+    csv_path = os.path.join(EXP_CAL_DIR, "calibration.csv")
+    if not os.path.exists(csv_path):
+        return None, None
+    z = pd.read_csv(csv_path).z_um.values.astype(np.float32)
+    stack = np.stack([np.asarray(Image.open(
+        os.path.join(EXP_CAL_DIR, f"B{i + 1:05d}.tif")))
+        for i in range(len(z))]).astype(np.float32)
+    # The shipped stack runs past the trained range by a bracketing plane,
+    # which no particle is ever generated in.
+    try:
+        import generate_experimental as gexp
+        lo, hi = gexp.Z_TRAINED_UM
+        keep = (z >= lo - 1e-6) & (z <= hi + 1e-6)
+        stack, z = stack[keep], z[keep]
+    except Exception:
+        pass
+    return stack, z
+
+
+def fig_calstack():
+    """The two calibration stacks, sampled across depth.
+
+    Top row the synthetic case, bottom row the experimental one, five planes
+    each, evenly spaced through the depth range that case is trained over.
+    Both rows are in image pixels, centred on the particle, each at its own
+    extent; only the vertical axis is ticked.
+    """
+    syn, z_syn = _synthetic_stack()
+    exp, z_exp = _experimental_stack()
+    rows = [(syn, z_syn, r"$\mu$SIG", lambda v: rf"$z = {v:.2f}$",
+             CAL_TICKS_SYN)]
+    if exp is not None:
+        rows.append((exp, z_exp, "experimental",
+                     lambda v: rf"$z = {v:+.0f}$ $\mu$m", CAL_TICKS_EXP))
+    else:
+        print("  [calstack] templates/Channel_cal absent -- synthetic row only")
+
+    fig, ax = plt.subplots(len(rows), CAL_NCOL, figsize=(7.16, 3.3), dpi=600,
+                           squeeze=False, constrained_layout=True)
+    for r, (stack, z, label, fmt, ticks) in enumerate(rows):
+        idx = np.linspace(0, len(z) - 1, CAL_NCOL).round().astype(int)
+        h = stack.shape[-1] / 2.0
+        lim = max(abs(t) for t in ticks)
+        for c, i in enumerate(idx):
+            a = ax[r, c]
+            im = stack[i]
+            im = im / max(float(im.max()), 1e-12)
+            a.imshow(im, cmap="gray", vmin=0, vmax=1, interpolation="nearest",
+                     extent=(-h, h, h, -h))
+            # Frame the ticks, not the whole stored stamp.
+            a.set_xlim(-lim, lim)
+            a.set_ylim(lim, -lim)
+            a.set_title(fmt(float(z[i])), fontsize=9, pad=3)
+            a.set_xticks(())
+            if c:
+                a.set_yticks(())
+            else:
+                a.set_yticks(ticks)
+                a.tick_params(labelsize=8)
+        ax[r, 0].set_ylabel(label, fontsize=11)
+        # Panel letter inside the frame; the title slot carries the depth.
+        ax[r, 0].text(0.04, 0.96, f"({chr(97 + r)})", transform=ax[r, 0].transAxes,
+                      color="w", fontsize=12, fontweight="bold",
+                      va="top", ha="left")
+    out = os.path.join(FIGS_DIR, "fig_calstack.eps")
+    fig.savefig(out, bbox_inches="tight")
+    fig.savefig(out.replace(".eps", ".png"), dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print("wrote", out, "(+ .png)")
 
 
 # ----------------------------------------------------------------------------
@@ -149,9 +224,8 @@ def fig_labels():
     fig.savefig(out1, bbox_inches="tight", pad_inches=0); plt.close(fig)
     print("wrote", out1)
 
-    # --- pick a BS×BS closeup window holding ~TARGET particles, kept a margin
-    #     (PAD) inside the frame for visual padding and biased toward the
-    #     center-right of the patch. ---
+    # --- a BS x BS closeup window holding ~TARGET particles, kept PAD inside
+    #     the frame and biased toward the centre-right of the patch. ---
     BS, TARGET, PAD = 20, 5, 14
     cx_pref, cy_pref = 0.60 * W, 0.50 * H          # preferred window centre (center-right)
     pk_xy, _ = ev.gt_peaks_xyz(peaks)
@@ -221,8 +295,8 @@ def fig_labels():
             a.set_aspect("equal"); a.set_xticks(()); a.set_yticks(())
         full.set_xlim(0, W); full.set_ylim(H, 0)
         full.add_patch(Rectangle((wx0, wy0), ws, ws, fill=False, edgecolor=wc, linewidth=1.2))
-        # mathtext (usetex=False) for the two-line titles — MiKTeX here chokes on
-        # multi-line usetex strings; mathtext renders $...$ + newlines reliably.
+        # mathtext (usetex=False) for the two-line titles: usetex does not
+        # render a multi-line string.
         full.set_ylabel(row_titles[r], fontsize=9, rotation=90, labelpad=14, va="center", usetex=False)
         full.text(0.05, 0.95, letters[r], transform=full.transAxes, va="top", ha="left",
                   fontsize=14, fontweight="bold",
@@ -308,9 +382,8 @@ NOISE_TITLES = {
 LABEL_FS, TK_FS, LEG_FS = 11, 9, 8
 
 
-# density-axis ticks: decades + their 3× multiples (labelled).  Detection spans
-# down to the mu-SIG range (3e-4); localization only has synthetic data (>= 1e-3),
-# so it drops the 3e-4 tick.
+# Density-axis ticks: decades and their 3x multiples.  Localization has
+# synthetic data only (>= 1e-3), so it drops the 3e-4 tick.
 XTICKS  = [3e-4, 1e-3, 3e-3, 1e-2, 3e-2]
 XLABELS = [r"$3{\times}10^{-4}$", r"$10^{-3}$", r"$3{\times}10^{-3}$",
            r"$10^{-2}$", r"$3{\times}10^{-2}$"]
@@ -331,11 +404,9 @@ def fig_metrics():
     sig = pd.read_csv(sig_path).sort_values("ppp") if os.path.exists(sig_path) else None
 
     # ---- detection: rows = noise level; P / R / F1 together on one axis ------
-    #      metric -> linestyle; dataset -> colour (extended = navy, mu-SIG = orange).
-    #      "extended" = single-particle template repeated; mu-SIG = ray-traced.
-    #      The MicroSIG reference is overlaid on the high-noise panel only.
-    #      Panels share the x-axis, so the low-noise panel simply has no data
-    #      left of 1e-3 (where only the mu-SIG points sit).
+    #      metric -> linestyle, noise level -> colour and marker.  The MicroSIG
+    #      reference is overlaid on the high-noise panel only.  The panels share
+    #      the x-axis, and only the mu-SIG points sit left of 1e-3.
     metric_styles = [("F1", "-"), ("Precision", "--"), ("Recall", ":")]
     
     noise_colors = {"LN": "navy", "HN":"darkorange"}

@@ -1,14 +1,29 @@
 __pycache__/
 *.pyc
 
-# Generated locally by the reproduction steps in the README -- not distributed.
-#   data/          synthetic train (~30 GB) + eval sets, and the MicroSIG download
-#   results/       metrics CSVs and figures
+# Generated locally by the reproduction steps in the README:
+#   data/          synthetic and experimental train + eval sets, and the
+#                  MicroSIG download
 #   network/runs/  training checkpoints
-# The calibration stack (templates/) and the published checkpoint
-# (network/Defocus_PCNN_net00_Epoch00100.pth) are NOT generated and must stay
-# tracked: without them generate_synthetic.py and evaluate.py cannot run.
+# templates/ and the two published checkpoints under network/ are not
+# generated and stay tracked.
 data/
-results/
 network/runs/
+
+# Generated tiles are .npz.  The blanket rule guards against a stray multi-GB
+# tile outside data/; the exceptions are distributed, not generated.
 *.npz
+!example_data/**/*.npz
+!templates/**/*.npz
+!experimental/**/*.npz
+
+# The metrics CSVs and experimental/tracks/ are tracked:
+# make_figures_experimental.py reads the tracks and nothing else.  The rendered
+# figures are not -- they are regenerated from those tables.
+/results/figures
+example_data/det_C_01.npz
+example_data/det_C_02.npz
+example_data/det_C_04.npz
+example_data/det_C_08.npz
+example_data/det_C_16.npz
+/experimental/tracks
