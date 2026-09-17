@@ -133,7 +133,7 @@ TREND_Y0 = 5.5e-4
 CMAP = plt.get_cmap("magma_r").copy()
 CMAP.set_bad("white")
 #: Depth colouring for the qualitative panel.  Reversed: depth runs negative.
-ZCMAP = "viridis_r"
+ZCMAP = "rainbow"
 
 # Single-column figure metrics, matching make_figures.py's metric figures.
 LABEL_FS, TK_FS, LEG_FS = 11, 9, 8
@@ -438,8 +438,17 @@ def fig_qual():
     fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.9), dpi=600,
                              constrained_layout=True)
     norm = Normalize(vmin=WD, vmax=WS)
+    
+    hex_theta = np.linspace(0, 2*np.pi, 7) + np.pi/6
+    hex_x = np.cos(hex_theta)
+    hex_y = np.sin(hex_theta)
+    
+    hex_scale = 50 / (2*(5-(-68)))
+    hex_min = 2.0
+    
+    hi_list = (950, 1500, 5000)
 
-    for ax, lab in zip(axes, SHOW_QUAL):
+    for i, (ax, lab) in enumerate(zip(axes, SHOW_QUAL)):
         conc = dict(SERIES)[lab]
         img = load_patch(os.path.join(PATCH_DIR, lab, f"frame_{FRAME:04d}.tif"))
         if os.path.exists(CKPT):
@@ -450,8 +459,11 @@ def fig_qual():
             pq, z = np.empty((0, 2)), np.empty(0)
 
         w0, w1 = QUAL_LO, QUAL_LO + QUAL_DISPLAY
-        v = img[w0:w1, w0:w1]
-        lo, hi = np.percentile(v, [2.0, 99.6])
+        v = img[w0:w1, w0:w1].astype(np.float32)
+        lo, hi = np.percentile(v, [2.0, 99])
+        print(lo, hi)
+        
+        lo, hi = 200, hi_list[i]
         ax.imshow(v, cmap="gray", vmin=lo, vmax=hi, origin="upper",
                   interpolation="nearest")
         # The network ran on the whole patch: keep the peaks inside the
@@ -459,9 +471,20 @@ def fig_qual():
         inw = ((pq[:, 0] >= w0) & (pq[:, 0] < w1)
                & (pq[:, 1] >= w0) & (pq[:, 1] < w1))
         pqw, zw = pq[inw] - w0, z[inw]
+        
+        zw_norm = norm(zw)
+        
+        
         ax.scatter(pqw[:, 0], pqw[:, 1], s=QUAL_MS, marker="x",
                    linewidth=QUAL_LW, zorder=4,
-                   color=plt.get_cmap(ZCMAP)(norm(zw)))
+                   color=plt.get_cmap(ZCMAP)(zw_norm))
+                   
+        hex_outline_r = (hex_scale * zw + hex_min)
+        hex_outline_x = pqw[:, 0, None] + hex_outline_r[:, None] * hex_x[None, :]
+        hex_outline_y = pqw[:, 1, None] + hex_outline_r[:, None] * hex_y[None, :]
+        
+        for i in range(pqw[:,0].size):
+            ax.plot(hex_outline_x[i], hex_outline_y[i], lw=1, color=plt.get_cmap(ZCMAP)(zw_norm[i]))
 
         side = QUAL_DISPLAY
         ax.set_title(rf"$C = {conc}$", fontsize=LABEL_FS)
