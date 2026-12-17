@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the article below."
+title: "Detection and three-dimensional localization of defocused particle images with convolutional U-nets"
+type: software
+authors:
+  - family-names: "Yamakaitis"
+    given-names: "Mark J."
+repository-code: "https://github.com/myamakaitis/DefocusParticleUnet"
+license: BSD-3-Clause
+preferred-citation:
+  type: article
+  authors:
+    - family-names: "Yamakaitis"
+      given-names: "Mark J."
+    - family-names: "Fort"
+      given-names: "Charles"
+    - family-names: "Rosen"
+      given-names: "Josh R."
+    - family-names: "Bardet"
+      given-names: "Philippe M."
+  title: "Detection and three-dimensional localization of defocused particle images with convolutional U-nets"
+  journal: "Experiments in Fluids"
+  volume: 68
+  issue: 1
+  start: 12
+  year: 2026
+  date-published: 2026-12-16
+  doi: "10.1007/s00348-026-04351-7"
+  url: "https://doi.org/10.1007/s00348-026-04351-7"

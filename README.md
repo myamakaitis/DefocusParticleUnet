@@ -1,4 +1,4 @@
-# pcnn-defocus
+# Detection and three-dimensional localization of defocused particle images with convolutional U-nets
 
 Training and evaluation code for a convolutional neural network that detects
 and localizes (x, y, z) defocused particle images, using a calibration stack as
@@ -282,6 +282,31 @@ scaled by `model.meta["z_range"]` to give micrometres.
   frame and so runs the network on the patch rather than converting back.
 - The `pcnn/` module is fully self-contained; this repository has no external
   dependency beyond the packages listed in `requirements.txt`.
+
+## Citation
+
+If you use this code or the trained networks, please cite:
+
+> M. J. Yamakaitis, C. Fort, J. R. Rosen and P. M. Bardet, "Detection and
+> three-dimensional localization of defocused particle images with convolutional
+> U-nets," *Experiments in Fluids* **68**(1), 12 (2026).
+> [doi:10.1007/s00348-026-04351-7](https://doi.org/10.1007/s00348-026-04351-7)
+
+```bibtex
+@article{Yamakaitis2026,
+  author  = {Yamakaitis, Mark J. and Fort, Charles and Rosen, Josh R. and Bardet, Philippe M.},
+  title   = {Detection and three-dimensional localization of defocused particle images with convolutional {U}-nets},
+  journal = {Experiments in Fluids},
+  volume  = {68},
+  number  = {1},
+  pages   = {12},
+  year    = {2026},
+  doi     = {10.1007/s00348-026-04351-7}
+}
+```
+
+GitHub's "Cite this repository" reads the same reference from
+[CITATION.cff](CITATION.cff).
 
 ## License
 

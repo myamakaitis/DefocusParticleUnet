@@ -10,6 +10,9 @@ Reproduces every figure from the repository contents:
     fig_detection.eps    — P / R / F1 vs density, low-/high-noise rows   (needs evaluate.py)
     fig_localization.eps — lateral (xy) & depth (z) error vs density,
                             RMSE + median, both noise levels              (needs evaluate.py)
+    fig_pthr.eps         — best-F1 threshold vs density, both noise levels (needs evaluate.py)
+    fig_zdetect.eps      — recall vs depth, training densities, both noise levels (needs evaluate.py)
+    fig_zdetect_f1.eps   — F1 vs depth, same layout
 
 Usage:
     python make_figures.py               # all figures
@@ -17,6 +20,7 @@ Usage:
 """
 import os
 import glob
+from itertools import combinations
 import shutil
 import argparse
 
@@ -28,13 +32,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 from matplotlib.lines import Line2D
-from matplotlib.patches import Rectangle, ConnectionPatch
+from matplotlib.patches import Rectangle, ConnectionPatch, Circle
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from PIL import Image
 
 import generate_synthetic as gen
 import evaluate as ev
-from pcnn import PeakCNN_UNet_4level_ConvNeXt
+from pcnn import PeakCNN_UNet_4level_ConvNeXt, match_peaks
 
 # ----------------------------------------------------------------------------
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -206,10 +210,85 @@ def fig_density_range():
 # ----------------------------------------------------------------------------
 # Example input patch + label channels (with a detail-view zoom)
 # ----------------------------------------------------------------------------
+PAN_TO = (0.70, 0.45)       # where the triplet goes, as a fraction of the patch
+BS, SS = 20, 7              # closeup window sizes [px]: images / offsets row
+BS_SHIFT = (4, -3)          # offset of the larger windows from the triplet centre [px]
+DOT_R = 0.12                # radius of the true-centre dot in the offsets row [px]
+
+
+def _tightest_triplet(peaks):
+    """Centroid of the three particles with the smallest mutual separation."""
+    xy = peaks[:, :2].cpu().numpy()
+    d = np.linalg.norm(xy[:, None] - xy[None], axis=2)
+    t = min(combinations(range(len(xy)), 3),
+            key=lambda t: max(d[t[0], t[1]], d[t[0], t[2]], d[t[1], t[2]]))
+    return xy[list(t)].mean(0)
+
+
+def pan_patch(peaks, shift, tile, device, seed):
+    """Re-render a patch with its particles moved by `shift` (integer px).
+
+    Particles that leave the frame are dropped; the strip the original patch no
+    longer covers is filled with fresh particles at the same density, so the
+    panned view has no blank margin.  Same renderer and labels as
+    generate_synthetic.GenSampledPSFTile (noise at LN).
+
+    Returns (img, gt, peaks), as render_patch does.
+    """
+    hi = tile - 1
+    n = peaks.shape[0]
+    p = peaks.clone().to(device)
+    p[:, :2] += torch.as_tensor(shift, dtype=p.dtype, device=device)
+    p = p[(p[:, 0] >= 0) & (p[:, 0] <= hi) & (p[:, 1] >= 0) & (p[:, 1] <= hi)]
+
+    # fresh particles outside the rectangle the original patch still covers
+    x0, y0 = float(shift[0]), float(shift[1])
+    ow = max(0.0, min(hi, x0 + hi) - max(0.0, x0))
+    oh = max(0.0, min(hi, y0 + hi) - max(0.0, y0))
+    n_new = int(round(n * (1.0 - ow * oh / hi ** 2)))
+    g = torch.Generator().manual_seed(seed)
+    cand = torch.rand(20 * n_new + 20, 4, generator=g)
+    inside = ((cand[:, 0] * hi >= x0) & (cand[:, 0] * hi <= x0 + hi) &
+              (cand[:, 1] * hi >= y0) & (cand[:, 1] * hi <= y0 + hi))
+    new = cand[~inside][:n_new].to(device)
+    sig = float(np.sqrt(np.log(1.0 + gen.I_STD ** 2)))
+    mu = -0.5 * sig ** 2                                  # LogNormal, mean 1.0
+    new = torch.stack([new[:, 0] * hi, new[:, 1] * hi, new[:, 2],
+                       torch.exp(mu + sig * torch.randn(new.shape[0], generator=g).to(device))], dim=1)
+    P = torch.cat([p, new])
+
+    # accumulate interpolated PSFs, chunked (as in GenSampledPSFTile)
+    psf = gen.build_psf_interpolator(device)
+    yy, xx = torch.meshgrid(torch.arange(tile, device=device, dtype=torch.float32),
+                            torch.arange(tile, device=device, dtype=torch.float32), indexing="ij")
+    ys, xs, HW = yy.reshape(-1), xx.reshape(-1), tile * tile
+    chunk = max(1, 4_000_000 // HW)
+    img = torch.zeros(HW, device=device)
+    with torch.no_grad():
+        for s in range(0, P.shape[0], chunk):
+            c = P[s:s + chunk]
+            q = torch.stack([c[:, 2, None].expand(-1, HW),
+                             ys[None] - c[:, 1, None], xs[None] - c[:, 0, None]], dim=-1)
+            img += (c[:, 3, None] * psf(q)).sum(0)
+    torch.manual_seed(seed)
+    img = img.reshape(tile, tile) + LN * torch.randn(tile, tile, device=device)
+
+    ip, iq = P[:, 0].round().long(), P[:, 1].round().long()
+    gt = torch.stack(gen._make_gt_maps(P[:, 0], P[:, 1], ip, iq, P[:, 2], P[:, 3],
+                                       tile, tile, gen.GT_SIGMA, gen.GT_WINDOW_SIZE, device))
+    return img, gt, P
+
+
 def fig_labels():
     # Slightly denser patch so a small closeup window can hold ~5 particles.
     N_PEAKS = 64
     img_ln, _, gt, peaks = render_patch(128, N_PEAKS, CPU, SEED)
+    # Pan the patch so its tightest particle triplet sits where the closeups are.
+    tri = _tightest_triplet(peaks)
+    shift = np.round(np.array(PAN_TO) * 128 - tri)
+    img_ln, gt, peaks = pan_patch(peaks, shift, 128, CPU, SEED)
+    cx3, cy3 = tri + shift
+    print(f"triplet at ({tri[0]:.1f},{tri[1]:.1f}) panned by {shift.astype(int).tolist()} -> ({cx3:.1f},{cy3:.1f})")
     img = img_ln.cpu().numpy()
     g = gt.cpu().numpy()
     prob, dp, dq, z = g[0], g[1], g[2], g[3]
@@ -224,39 +303,18 @@ def fig_labels():
     fig.savefig(out1, bbox_inches="tight", pad_inches=0); plt.close(fig)
     print("wrote", out1)
 
-    # --- a BS x BS closeup window holding ~TARGET particles, kept PAD inside
-    #     the frame and biased toward the centre-right of the patch. ---
-    BS, TARGET, PAD = 20, 5, 14
-    cx_pref, cy_pref = 0.60 * W, 0.50 * H          # preferred window centre (center-right)
-    pk_xy, _ = ev.gt_peaks_xyz(peaks)
-    px, py = pk_xy[:, 0].cpu().numpy(), pk_xy[:, 1].cpu().numpy()
-    cands = []
-    for by0 in range(PAD, H - BS - PAD + 1):
-        for bx0 in range(PAD, W - BS - PAD + 1):
-            c = int(np.count_nonzero((px >= bx0) & (px < bx0 + BS) & (py >= by0) & (py < by0 + BS)))
-            cands.append((c, bx0, by0))
-    pool = [t for t in cands if abs(t[0] - TARGET) <= 1] or cands
-    ncap, bx0, by0 = min(pool, key=lambda t: (abs(t[0] - TARGET),
-                                              (t[1] + BS / 2 - cx_pref) ** 2 + (t[2] + BS / 2 - cy_pref) ** 2))
-    bx1, by1 = bx0 + BS, by0 + BS
-    print(f"closeup {BS}px window at ({bx0},{by0}) holds {ncap} particles")
-
     THR, ACCENT, ACCENT2 = 0.15, "red", "deepskyblue"
     mask = prob > THR
     ys, xs = np.nonzero(mask)
     zcmap = plt.get_cmap("viridis").copy(); zcmap.set_bad("white")
     zm = np.ma.masked_array(z, mask=~mask)
 
-    # The offsets row (ZOOM_ROW) zooms its closeup further
-    from itertools import combinations
+    # Closeup windows centred on the triplet, edges on pixel edges (half-integers);
+    # the offsets row (ZOOM_ROW) zooms in further.
     ZOOM_ROW = 2
-
-
-    cx3, cy3, SS = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0, 4
-    cy3 -= 5
-    cx3 += 0.5
-    sx0, sy0 = cx3 - SS / 5.0, cy3 - SS / 5.0
-    print(f"row {ZOOM_ROW} closeup zoomed to {SS}px on 3-cluster at ({cx3:.1f}, {cy3:.1f})")
+    snap = lambda c, size: np.round(c - size / 2 - 0.5) + 0.5
+    bx0, by0 = snap(cx3, BS) + BS_SHIFT[0], snap(cy3, BS) + BS_SHIFT[1]
+    sx0, sy0 = snap(cx3, SS), snap(cy3, SS)
 
     def _row_window(r):
         return (sx0, sy0, SS, ACCENT2) if r == ZOOM_ROW else (bx0, by0, BS, ACCENT)
@@ -266,6 +324,10 @@ def fig_labels():
                   r"$(\Delta x, \Delta y)$" + "\n[Channels 1, 2]",   # raw math + real newline
                   "$z$\n[Channel 3]")
     letters = ("a)", "b)", "c)", "d)")
+
+    # Pixel i is centred on coordinate i (the convention of the particle list and
+    # of the offset channels), so its edges sit at i +/- 0.5.
+    EXT = [-0.5, W - 0.5, H - 0.5, -0.5]
 
     # single column of a two-column paper: narrow, tall (4 rows x full/detail).
     fig, ax = plt.subplots(4, 2, figsize=(3.4, 6.4), dpi=300)
@@ -283,17 +345,24 @@ def fig_labels():
         m = None
         for a in (full, det):
             if r == 0:
-                a.imshow(img, cmap="gray", vmin=0, vmax=vmax_img, interpolation="nearest", extent=[0, W, H, 0])
+                a.imshow(img, cmap="gray", vmin=0, vmax=vmax_img, interpolation="nearest", extent=EXT)
             elif r == 1:
-                m = a.imshow(prob, cmap="magma", vmin=0, vmax=1, interpolation="nearest", extent=[0, W, H, 0])
+                m = a.imshow(prob, cmap="magma", vmin=0, vmax=1, interpolation="nearest", extent=EXT)
             elif r == 2:
                 a.set_facecolor("white")
-                a.quiver(xs, ys, dp[mask], dq[mask], angles="xy", scale_units="xy", scale=1,
-                         color="k", width=0.01)
+                # Arrows stop at the edge of a dot on the true centre, so tips
+                # of neighbouring pixels do not touch.
+                mag = np.hypot(dp[mask], dq[mask])
+                keep = mag > DOT_R
+                f = (mag[keep] - DOT_R) / mag[keep]
+                a.quiver(xs[keep], ys[keep], dp[mask][keep] * f, dq[mask][keep] * f,
+                         angles="xy", scale_units="xy", scale=1, color="k", width=0.01)
+                for cx, cy in peaks[:, :2].numpy():
+                    a.add_patch(Circle((cx, cy), DOT_R, facecolor="k", edgecolor="none", zorder=3))
             else:
-                m = a.imshow(zm, cmap=zcmap, vmin=0, vmax=1, interpolation="nearest", extent=[0, W, H, 0])
+                m = a.imshow(zm, cmap=zcmap, vmin=0, vmax=1, interpolation="nearest", extent=EXT)
             a.set_aspect("equal"); a.set_xticks(()); a.set_yticks(())
-        full.set_xlim(0, W); full.set_ylim(H, 0)
+        full.set_xlim(EXT[0], EXT[1]); full.set_ylim(EXT[2], EXT[3])
         full.add_patch(Rectangle((wx0, wy0), ws, ws, fill=False, edgecolor=wc, linewidth=1.2))
         # mathtext (usetex=False) for the two-line titles: usetex does not
         # render a multi-line string.
@@ -302,6 +371,11 @@ def fig_labels():
                   fontsize=14, fontweight="bold",
                   bbox=dict(facecolor="white", edgecolor="none", alpha=0.7, pad=1.5))
         det.set_xlim(wx0, wx0 + ws); det.set_ylim(wy0 + ws, wy0)
+        if r in (ZOOM_ROW, 3):     # pixel edges: each arrow starts at a cell centre
+            det.set_xticks(wx0 + np.arange(1, ws)); det.set_yticks(wy0 + np.arange(1, ws))
+            det.grid(True, color="0.75" if r == ZOOM_ROW else "0.86", linewidth=0.6 if r == ZOOM_ROW else 0.25)
+            det.set_axisbelow(True)
+            det.tick_params(length=0, labelbottom=False, labelleft=False)
         for s in det.spines.values():
             s.set_edgecolor(wc); s.set_linewidth(1.4); s.set_visible(True)
         _cbar(det, m, show=(r in (1, 3)))
@@ -470,18 +544,114 @@ def fig_metrics():
     fig.savefig(out); plt.close(fig); print("wrote", out)
 
 
+def fig_zdetect():
+    """Recall and F1 against depth on the synthetic eval set, at the three
+    training densities and both noise levels (low solid, high dashed).  Each
+    density / noise pair uses its own best-F1 threshold.
+
+    Per depth bin, true positives and misses are binned by true z and false
+    positives by detected z; F1 = 2 TP / (2 TP + FP + FN).
+    """
+    det = pd.read_csv(os.path.join(ev.RESULTS_DIR, "detection_metrics.csv"))
+    model = PeakCNN_UNet_4level_ConvNeXt.load_checkpoint(ev.DEFAULT_CKPT, device=ev.device).to(ev.device).eval()
+    NB = 10
+    edges = np.linspace(0.0, 1.0, NB + 1)
+    cen = 0.5 * (edges[1:] + edges[:-1])
+    dens = [float(v) for v in TRAIN_DENS]
+    cols = plt.get_cmap("viridis")(np.linspace(0.0, 0.85, len(dens)))
+    styles = ((LN, "-", "o"), (HN, "--", "s"))
+
+    def binned(z):
+        return np.clip(np.digitize(z, edges) - 1, 0, NB - 1)
+
+    curves = {}                                   # (ppp, noise) -> (recall, F1) per bin
+    for ppp in dens:
+        for ns, _, _ in styles:
+            thr = _nearest_thr(det, ppp, ns)
+            folder = os.path.join(ev.EVAL_DIR, f"{ppp:.3f}ppp", f"{ns:.4f}Noise")
+            z_gt, z_hit, z_fp = [], [], []
+            for n in range(ev.EVAL_SAMPLES):
+                data = np.load(os.path.join(folder, f"case{n:04d}.npz"))
+                gt_xy, gt_z = ev.gt_peaks_xyz(torch.from_numpy(data["peaks"]).float().to(ev.device))
+                pr_xy, _, pr_z = ev.pred_peaks_xyz(ev.model_predict(model, torch.from_numpy(data["img"]).float()), thr)
+                m = match_peaks(gt_xy, pr_xy, ev.DIST_THRESH)[4].cpu().numpy() if len(pr_xy) else np.empty((0, 2), int)
+                hit = np.zeros(len(gt_z), bool); hit[m[:, 1]] = True
+                fp = np.ones(len(pr_xy), bool); fp[m[:, 0]] = False
+                z_gt.append(gt_z.cpu().numpy()); z_hit.append(hit)
+                z_fp.append(pr_z.cpu().numpy()[fp])
+            z_gt, z_hit, z_fp = map(np.concatenate, (z_gt, z_hit, z_fp))
+            bg = binned(z_gt)
+            tp = np.bincount(bg[z_hit], minlength=NB).astype(float)
+            fn = np.bincount(bg[~z_hit], minlength=NB).astype(float)
+            fpk = np.bincount(binned(z_fp), minlength=NB).astype(float)
+            curves[(ppp, ns)] = (tp / (tp + fn), 2 * tp / (2 * tp + fpk + fn))
+            print(f"  ppp={ppp:.3f} noise={ns:.4f} thr={thr:.3f}: R={tp.sum() / (tp + fn).sum():.3f} "
+                  f"F1={2 * tp.sum() / (2 * tp.sum() + fpk.sum() + fn.sum()):.3f}")
+
+    def draw(k, ylabel, name):
+        fig, ax = plt.subplots(figsize=(3.0, 3.0), dpi=600)
+        handles = []
+        for ppp, c in zip(dens, cols):
+            for ns, ls, mk in styles:
+                ax.plot(curves[(ppp, ns)][k], cen, ls, marker=mk, ms=3.4, lw=1.2, color=c)
+            handles.append(Line2D([0], [0], color=c, lw=1.2, label=rf"${ppp:g}$"))
+        # Colour keys the density, symbol and dash the noise level.
+        handles += [Line2D([], [], ls="none", label=r"$\sigma_w$"),
+                    Line2D([0], [0], color="0.35", lw=1.2, ls="-", marker="o", ms=3.4, label=r"$2.5\mathrm{e}{-}3$"),
+                    Line2D([0], [0], color="0.35", lw=1.2, ls="--", marker="s", ms=3.4, label=r"$6.25\mathrm{e}{-}2$")]
+        ax.set_xlabel(ylabel, fontsize=LABEL_FS)
+        ax.set_ylabel(r"$z$", fontsize=LABEL_FS)
+        ax.set_xlim(0, 1.02); ax.set_ylim(0, 1)
+        ax.tick_params(labelsize=TK_FS); ax.grid(True)
+        ax.legend(handles=handles, fontsize=LEG_FS, loc="center left", bbox_to_anchor=(0.0, 0.6),
+                  handlelength=1.5, labelspacing=0.25, title=r"$N_i$", title_fontsize=LEG_FS,
+                  facecolor="white", edgecolor="none", framealpha=1.0)
+        fig.tight_layout()
+        out = os.path.join(FIGS_DIR, name)
+        fig.savefig(out); plt.close(fig); print("wrote", out)
+
+    draw(0, r"$R$", "fig_zdetect.eps")
+    draw(1, r"$F_1$", "fig_zdetect_f1.eps")
+
+
+def fig_pthr():
+    """Best-F1 threshold p_thr against density, both noise levels."""
+    det = pd.read_csv(os.path.join(ev.RESULTS_DIR, "detection_metrics.csv"))
+    fig, ax = plt.subplots(figsize=(3.6, 2.6), dpi=600)
+    ax.vlines(TRAIN_DENS, 0, 1, color="#52C9E8", linewidth=2.2, zorder=-1)
+    for tag, ns, c, mk in (("LN", LN, "navy", "o"), ("HN", HN, "darkorange", "s")):
+        s = det[np.isclose(det.noise, ns)].sort_values("ppp")
+        ax.plot(s.ppp, s.Thr, ms=4, color=c, marker=mk, ls="-")
+    _density_xaxis(ax, (0.0009, 0.055), XTICKS_LOC, XLABELS_LOC)
+    ax.set_ylim(0.3, 0.5); ax.grid(True)
+    ax.set_xlabel(r"$N_i$ [ppp]", fontsize=LABEL_FS)
+    ax.set_ylabel(r"$p_{\mathrm{thr}}$", fontsize=LABEL_FS)
+    ax.legend(handles=[
+        Line2D([0], [0], marker="s", ms=3, color="darkorange", ls="-", label=r"$\sigma_w{=}6.25\mathrm{e}{-}2$"),
+        Line2D([0], [0], marker="o", ms=3, color="navy", ls="-", label=r"$\sigma_w{=}2.5\mathrm{e}{-}3$"),
+    ], fontsize=LEG_FS, loc="lower left")
+    fig.tight_layout()
+    out = os.path.join(FIGS_DIR, "fig_pthr.eps")
+    fig.savefig(out); plt.close(fig); print("wrote", out)
+
+
 FIGS = {
     "calstack": fig_calstack,
     "density_range": fig_density_range,
     "labels": fig_labels,
     "qualitative": fig_qualitative,
     "metrics": fig_metrics,
+    "pthr": fig_pthr,
+    "zdetect": fig_zdetect,
 }
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--fig", default="all", help=f"comma list of {list(FIGS)} or 'all'")
+    ap.add_argument("--cpu", action="store_true", help="run the networks on the CPU")
     args = ap.parse_args()
+    if args.cpu:
+        ev.device = torch.device("cpu")
     os.makedirs(FIGS_DIR, exist_ok=True)
     which = list(FIGS) if args.fig == "all" else args.fig.split(",")
     for name in which:
